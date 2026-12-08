@@ -444,7 +444,20 @@ async def handle_message(client, msg, state):
         def up_cb(done, total):
             progress.update(done=done, total=total or real)
 
-        data = await asyncio.to_thread(gofile_upload, path, name, up_cb, cancel)
+        data = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                data = await asyncio.to_thread(gofile_upload, path, name, up_cb, cancel)
+                break
+            except Exception as e:
+                last_err = e
+                if cancel.is_set():
+                    raise Cancelled()
+                print(f"[retry] رفض Gofile ({e!r}) — بمحاولة {attempt + 1}/3", flush=True)
+                await asyncio.sleep(3 * (attempt + 1))
+        if data is None:
+            raise last_err
 
         link = data.get("downloadPage") or ""
         if not link:
