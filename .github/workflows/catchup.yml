@@ -1,0 +1,47 @@
+name: catchup
+
+# تشغيل يدوي: يعالج الملفات القديمة اللي اتخطت (backlog) ويرفعها مرة واحدة.
+
+on:
+  workflow_dispatch:
+    inputs:
+      backlog:
+        description: "عدد الرسائل اللي يرجع لها"
+        required: false
+        default: "20"
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  once:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        run: pip install --no-cache-dir "telethon==1.36.0" requests
+
+      - name: Process backlog
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER: ${{ vars.GOFILE_FOLDER }}
+          DELETE_AFTER_UPLOAD: ${{ vars.DELETE_AFTER_UPLOAD }}
+          STATE_FILE: tg_watch_state.json
+          COMMIT_STATE: "1"
+          BACKLOG: ${{ inputs.backlog }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python tg_watch.py --once --backlog "${BACKLOG:-20}"
