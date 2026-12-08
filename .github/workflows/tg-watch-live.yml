@@ -20,7 +20,7 @@ permissions:
   actions: write
 
 concurrency:
-  group: tg-watch-live
+  group: telegram-session
   cancel-in-progress: false
 
 jobs:
