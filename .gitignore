@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+tg_watch_state.json
+tg_session.txt
+*.session
+.env

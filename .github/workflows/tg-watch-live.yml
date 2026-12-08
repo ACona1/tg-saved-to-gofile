@@ -1,0 +1,97 @@
+name: tg-watch-live
+
+# مراقبة لحظية لـ Saved Messages (Telethon events) — مش polling.
+# كل رن بيشتغل ~5.5 ساعة وبعدها بيشغّل الرن اللي بعده لوحده (GH_PAT).
+# + cron كل 30 دقيقة كـ watchdog لو السلسلة اتقطعت.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "*/30 * * * *"
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: tg-watch-live
+  cancel-in-progress: false
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+
+    steps:
+      # في وضع الـ watchdog بس: مايبدأش لو فيه رن تاني شغال/مستني
+      - name: Guard
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if [ "${{ github.event_name }}" != "schedule" ]; then
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          N=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/tg-watch-live.yml/runs?per_page=30" \
+              --jq '[.workflow_runs[] | select(.status=="in_progress" or .status=="queued" or .status=="waiting" or .status=="requested" or .status=="pending")] | length')
+          echo "active runs (including me): $N"
+          if [ "$N" -gt 1 ]; then
+            echo "go=no" >> "$GITHUB_OUTPUT"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.guard.outputs.go == 'yes'
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        if: steps.guard.outputs.go == 'yes'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install deps
+        if: steps.guard.outputs.go == 'yes'
+        run: pip install --no-cache-dir "telethon==1.36.0" requests
+
+      - name: Watch Saved Messages (live)
+        if: steps.guard.outputs.go == 'yes'
+        env:
+          TG_API_ID: ${{ secrets.TG_API_ID }}
+          TG_API_HASH: ${{ secrets.TG_API_HASH }}
+          TG_SESSION: ${{ secrets.TG_SESSION }}
+          GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
+          GOFILE_FOLDER: ${{ vars.GOFILE_FOLDER }}
+          DELETE_AFTER_UPLOAD: ${{ vars.DELETE_AFTER_UPLOAD }}
+          STATE_FILE: tg_watch_state.json
+          COMMIT_STATE: "1"
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash -q || true
+          python tg_watch.py --max-minutes 330
+
+      - name: Save state (fallback)
+        if: always() && steps.guard.outputs.go == 'yes'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          if [ -z "$(git status --porcelain tg_watch_state.json)" ]; then
+            echo "مفيش تغيير"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f tg_watch_state.json
+          git commit -m "state: tg-watch [skip ci]"
+          git push
+
+      - name: Chain next run
+        if: always() && steps.guard.outputs.go == 'yes'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_PAT }}
+        run: gh workflow run tg-watch-live.yml -R "$GITHUB_REPOSITORY"
