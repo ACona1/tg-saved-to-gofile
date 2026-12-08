@@ -172,7 +172,7 @@ def gofile_upload(path, name, on_progress, cancel=None):
             f"https://{server}.gofile.io/contents/uploadfile",
             files={"file": (name, reader)},
             data=form,
-            timeout=(30, 7200),
+            timeout=(60, 3600),
         )
     finally:
         reader.close()
@@ -446,7 +446,7 @@ async def handle_message(client, msg, state):
 
         data = None
         last_err = None
-        for attempt in range(3):
+        for attempt in range(5):
             try:
                 data = await asyncio.to_thread(gofile_upload, path, name, up_cb, cancel)
                 break
