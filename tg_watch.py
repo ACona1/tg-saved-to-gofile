@@ -55,6 +55,7 @@ MAX_FILE_PREMIUM = 4 * 1024 ** 3
 CHUNK = 512 * 1024
 PARALLEL = max(1, min(16, int(os.environ.get("TG_PARALLEL", "6") or 6)))
 PARALLEL_MIN = 8 * 1024 ** 2
+STALL_TIMEOUT = max(10, int(os.environ.get("TG_STALL_TIMEOUT", "45") or 45))
 
 SEEN_LIMIT = 2000
 
@@ -251,6 +252,37 @@ def plan_parts(total, workers):
     return parts
 
 
+async def _iter_chunks(client, media, off, limit, cancel):
+    """بيقرأ الأجزاء مع مراقبة الإلغاء كل نص ثانية، وبيفشل لو تيليجرام علّق."""
+    stream = client.iter_download(media, offset=off, limit=limit, request_size=CHUNK)
+    it = stream.__aiter__()
+    try:
+        while True:
+            nxt = asyncio.ensure_future(it.__anext__())
+            last = time.monotonic()
+            while True:
+                done, _ = await asyncio.wait({nxt}, timeout=0.5)
+                if done:
+                    break
+                if cancel.is_set():
+                    nxt.cancel()
+                    await asyncio.gather(nxt, return_exceptions=True)
+                    raise Cancelled()
+                if time.monotonic() - last > STALL_TIMEOUT:
+                    nxt.cancel()
+                    await asyncio.gather(nxt, return_exceptions=True)
+                    raise TimeoutError("تيليجرام بطّأ/وقف الاستجابة")
+            try:
+                yield nxt.result()
+            except StopAsyncIteration:
+                return
+    finally:
+        try:
+            await stream.close()
+        except Exception:
+            pass
+
+
 async def download_fast(client, msg, path, cancel, on_bytes):
     """بينزّل الملف على أجزاء متوازية عبر نفس الاتصال (أسرع بكتير من طلب واحد)."""
     total = int(getattr(msg.file, "size", 0) or 0)
@@ -267,16 +299,26 @@ async def download_fast(client, msg, path, cancel, on_bytes):
             f.truncate(total)
 
         async def part_worker(off, length):
-            limit = (length + CHUNK - 1) // CHUNK
+            pos, remaining = off, length
+            attempts = 0
             with open(path, "r+b") as fh:
-                fh.seek(off)
-                async for chunk in client.iter_download(
-                    msg.media, offset=off, limit=limit, request_size=CHUNK
-                ):
-                    if cancel.is_set():
-                        raise Cancelled()
-                    fh.write(chunk)
-                    on_bytes(len(chunk))
+                while remaining > 0:
+                    try:
+                        limit = (remaining + CHUNK - 1) // CHUNK
+                        fh.seek(pos)
+                        async for chunk in _iter_chunks(client, msg.media, pos, limit, cancel):
+                            fh.write(chunk)
+                            pos += len(chunk)
+                            remaining -= len(chunk)
+                            on_bytes(len(chunk))
+                    except TimeoutError:
+                        if cancel.is_set():
+                            raise Cancelled()
+                        attempts += 1
+                        if attempts > 2:
+                            raise
+                        print(f"[retry] تيليجرام بطّأ — بكمّل من {human(pos)}", flush=True)
+                        await asyncio.sleep(1)
 
         tasks = [asyncio.create_task(part_worker(o, ln)) for o, ln in parts]
         try:
@@ -293,9 +335,7 @@ async def download_fast(client, msg, path, cancel, on_bytes):
         return real
 
     with open(path, "wb") as f:
-        async for chunk in client.iter_download(msg.media, request_size=CHUNK):
-            if cancel.is_set():
-                raise Cancelled()
+        async for chunk in _iter_chunks(client, msg.media, 0, None, cancel):
             f.write(chunk)
             on_bytes(len(chunk))
     return os.path.getsize(path)
