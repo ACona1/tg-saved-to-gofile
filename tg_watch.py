@@ -12,6 +12,8 @@
   WATCH_CHAT                              اختياري: 'me' (افتراضي) أو username/ID
   STATE_FILE                              اختياري: مسار ملف الحالة
   DELETE_AFTER_UPLOAD                     1 = يمسح الملف من Saved Messages بعد الرفع
+  TG_PARALLEL                             عدد الأجزاء المتوازية للتحميل (افتراضي 6)
+  TG_BOT_TOKEN                            اختياري: توكن بوت عشان يبعت زرار إلغاء
 
 الاستخدام:
   python tg_watch.py                # شغّال علطول (daemon)
@@ -27,11 +29,12 @@ import re
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 import requests
-from telethon import TelegramClient, events
+from telethon import Button, TelegramClient, events
 from telethon.sessions import StringSession
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -48,10 +51,30 @@ COMMIT_STATE = os.environ.get("COMMIT_STATE", "0") == "1"
 MAX_FILE = 2 * 1024 ** 3        # حد تيليجرام للحساب العادي
 MAX_FILE_PREMIUM = 4 * 1024 ** 3
 
+# التحميل المتوازي: تيليجرام بيدّي أقصى 512KB للطلب، فبنبعت كذا طلب في نفس الوقت
+CHUNK = 512 * 1024
+PARALLEL = max(1, min(16, int(os.environ.get("TG_PARALLEL", "6") or 6)))
+PARALLEL_MIN = 8 * 1024 ** 2
+
 SEEN_LIMIT = 2000
 
+CANCEL_WORDS = {
+    "/cancel", "/stop", "cancel", "stop",
+    "الغاء", "إلغاء", "الغى", "ألغى", "كنسل", "الغاء الملف", "إلغاء الملف",
+}
+
+CANCELS = {}   # status message id -> threading.Event
+ACTIVE = {}    # original message id -> dict
 BUSY = 0
-STOP = None  # asyncio.Event — بيتظبط في main
+STOP = None    # asyncio.Event — بيتظبط في main
+
+BOT = None          # TelegramClient للبوت (اختياري، عشان زرار الإلغاء)
+BOT_TOKEN = os.environ.get("TG_BOT_TOKEN", "").strip()
+ME_ID = None        # id حساب المستخدم (للرسائل من البوت)
+
+
+class Cancelled(Exception):
+    pass
 
 
 # ==================== الحالة ====================
@@ -99,18 +122,21 @@ def commit_state():
 
 # ==================== Gofile ====================
 class ProgressReader:
-    """غلاف على الملف عشان نحسب نسبة الرفع."""
+    """غلاف على الملف عشان نحسب نسبة الرفع + يسمح بالإلغاء وسط الرفع."""
 
-    def __init__(self, path, on_progress):
+    def __init__(self, path, on_progress, cancel=None):
         self._fh = open(path, "rb")
         self._size = os.path.getsize(path)
         self._done = 0
         self._cb = on_progress
+        self._cancel = cancel
 
     def __len__(self):
         return self._size
 
     def read(self, n=-1):
+        if self._cancel is not None and self._cancel.is_set():
+            raise Cancelled()
         data = self._fh.read(n)
         self._done += len(data)
         self._cb(self._done, self._size)
@@ -123,7 +149,7 @@ class ProgressReader:
             pass
 
 
-def gofile_upload(path, name, on_progress):
+def gofile_upload(path, name, on_progress, cancel=None):
     server = "upload"
     try:
         r = requests.get("https://api.gofile.io/servers", timeout=30).json()
@@ -139,7 +165,7 @@ def gofile_upload(path, name, on_progress):
     if GOFILE_FOLDER:
         form["folderId"] = GOFILE_FOLDER
 
-    reader = ProgressReader(path, on_progress)
+    reader = ProgressReader(path, on_progress, cancel)
     try:
         resp = requests.post(
             f"https://{server}.gofile.io/contents/uploadfile",
@@ -151,7 +177,7 @@ def gofile_upload(path, name, on_progress):
         reader.close()
 
     if resp.status_code == 404:
-        reader = ProgressReader(path, on_progress)
+        reader = ProgressReader(path, on_progress, cancel)
         try:
             resp = requests.post(
                 "https://upload.gofile.io/uploadfile",
@@ -178,6 +204,24 @@ def human(n):
     return f"{n / 1048576:.1f} MB" if n < 1024 ** 3 else f"{n / 1024 ** 3:.2f} GB"
 
 
+def human_speed(bps):
+    if bps >= 1048576:
+        return f"{bps / 1048576:.1f} MB/s"
+    return f"{bps / 1024:.0f} KB/s"
+
+
+def fmt_eta(sec):
+    try:
+        sec = int(sec)
+    except Exception:
+        return "—"
+    if sec <= 0 or sec > 86400 * 2:
+        return "—"
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
 def safe_name(name, fallback):
     name = re.sub(r'[\\/:*?"<>|\r\n]', "_", name or "").strip(". ")
     return name or fallback
@@ -191,6 +235,95 @@ def media_info(msg):
     ext = getattr(f, "ext", "") or ""
     name = safe_name(getattr(f, "name", "") or "", f"telegram_{msg.id}{ext}")
     return name, size
+
+
+def plan_parts(total, workers):
+    """يقسّم الملف لأجزاء متساوية (مضاعفات 512KB) عشان التحميل المتوازي."""
+    part = (total // workers) // CHUNK * CHUNK
+    if part <= 0:
+        return [(0, total)]
+    parts = []
+    off = 0
+    while off < total:
+        length = min(part, total - off)
+        parts.append((off, length))
+        off += length
+    return parts
+
+
+async def download_fast(client, msg, path, cancel, on_bytes):
+    """بينزّل الملف على أجزاء متوازية عبر نفس الاتصال (أسرع بكتير من طلب واحد)."""
+    total = int(getattr(msg.file, "size", 0) or 0)
+
+    if not total or not msg.media:
+        await msg.download_media(file=path)
+        if cancel.is_set():
+            raise Cancelled()
+        return os.path.getsize(path)
+
+    if total >= PARALLEL_MIN and PARALLEL > 1:
+        parts = plan_parts(total, PARALLEL)
+        with open(path, "wb") as f:
+            f.truncate(total)
+
+        async def part_worker(off, length):
+            limit = (length + CHUNK - 1) // CHUNK
+            with open(path, "r+b") as fh:
+                fh.seek(off)
+                async for chunk in client.iter_download(
+                    msg.media, offset=off, limit=limit, request_size=CHUNK
+                ):
+                    if cancel.is_set():
+                        raise Cancelled()
+                    fh.write(chunk)
+                    on_bytes(len(chunk))
+
+        tasks = [asyncio.create_task(part_worker(o, ln)) for o, ln in parts]
+        try:
+            await asyncio.gather(*tasks)
+        except BaseException:
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+
+        real = os.path.getsize(path)
+        if real != total:
+            raise RuntimeError(f"التحميل ناقص: {human(real)} من {human(total)}")
+        return real
+
+    with open(path, "wb") as f:
+        async for chunk in client.iter_download(msg.media, request_size=CHUNK):
+            if cancel.is_set():
+                raise Cancelled()
+            f.write(chunk)
+            on_bytes(len(chunk))
+    return os.path.getsize(path)
+
+
+# ==================== بوت الإلغاء (اختياري) ====================
+async def control_message(name, size, status_id):
+    """يبعت رسالة في شات البوت فيها زرار إلغاء. بيرجع None لو البوت مش متاح."""
+    if BOT is None or ME_ID is None:
+        return None
+    try:
+        return await BOT.send_message(
+            ME_ID,
+            f"⏳ جاري نقل: {name}\n{human(size)}",
+            buttons=[[Button.inline("❌ إلغاء", f"cancel:{status_id}".encode())]],
+        )
+    except Exception as e:
+        print(f"[bot] تعذر إرسال رسالة التحكم: {e!r}", flush=True)
+        return None
+
+
+async def control_update(ctrl, text):
+    if ctrl is None:
+        return
+    try:
+        await ctrl.edit(text)
+    except Exception:
+        pass
 
 
 # ==================== المعالجة ====================
@@ -211,18 +344,41 @@ async def handle_message(client, msg, state):
         await asyncio.to_thread(commit_state)
         return
 
-    status = await client.send_message(msg.chat_id, f"⬇️ بنزّل: {name}", reply_to=msg.id)
+    cancel = threading.Event()
     progress = {"phase": "download", "done": 0, "total": size, "note": ""}
+    started = time.monotonic()
+
+    status = await client.send_message(msg.chat_id, f"⬇️ بنزّل: {name}", reply_to=msg.id)
+    CANCELS[status.id] = cancel
+    ACTIVE[msg.id] = {"name": name, "status": status.id}
+    ctrl = await control_message(name, size, status.id)
 
     async def updater():
         last = ""
+        last_t, last_d, speed = time.monotonic(), 0, 0.0
         while True:
-            pct = int(progress["done"] * 100 / progress["total"]) if progress["total"] else 0
-            phase = progress["phase"]
-            if phase == "download":
-                text = f"⬇️ {name}\n{pct}% — {human(progress['done'])} / {human(progress['total'])}"
-            elif phase == "upload":
-                text = f"⬆️ بيرفع على Gofile\n{pct}% — {human(progress['done'])} / {human(progress['total'])}"
+            now = time.monotonic()
+            done = progress["done"]
+            total = progress["total"] or size or 1
+            pct = min(100, int(done * 100 / total))
+            dt = now - last_t
+            if dt >= 0.7:
+                inst = max(0.0, (done - last_d) / dt)
+                speed = inst if speed <= 0 else speed * 0.65 + inst * 0.35
+                last_t, last_d = now, done
+            eta = fmt_eta((total - done) / speed) if speed > 0 else "—"
+            filled = int(pct / 10)
+            bar = "▰" * filled + "▱" * (10 - filled)
+            if progress["phase"] == "download":
+                text = (f"⬇️ بينزّل: {name}\n"
+                        f"{bar} {pct}%\n"
+                        f"{human(done)} / {human(total)} • {human_speed(speed)} • باقي {eta}\n\n"
+                        f"⏹ للإلغاء: ابعت «الغاء»")
+            elif progress["phase"] == "upload":
+                text = (f"⬆️ بيرفع على Gofile: {name}\n"
+                        f"{bar} {pct}%\n"
+                        f"{human(done)} / {human(total)} • {human_speed(speed)} • باقي {eta}\n\n"
+                        f"⏹ للإلغاء: ابعت «الغاء»")
             else:
                 text = progress["note"]
             if text != last:
@@ -238,17 +394,17 @@ async def handle_message(client, msg, state):
     path = os.path.join(tmpdir, name)
 
     try:
-        await msg.download_media(
-            file=path,
-            progress_callback=lambda d, t: progress.update(done=d, total=t or size),
-        )
-        real = os.path.getsize(path)
+        def on_dl(n):
+            progress["done"] += n
+            progress["total"] = size
+
+        real = await download_fast(client, msg, path, cancel, on_dl)
         progress.update(phase="upload", done=0, total=real)
 
         def up_cb(done, total):
             progress.update(done=done, total=total or real)
 
-        data = await asyncio.to_thread(gofile_upload, path, name, up_cb)
+        data = await asyncio.to_thread(gofile_upload, path, name, up_cb, cancel)
 
         link = data.get("downloadPage") or ""
         if not link:
@@ -256,12 +412,18 @@ async def handle_message(client, msg, state):
 
         progress.update(phase="done", note="")
         task.cancel()
+        try:
+            await asyncio.gather(task, return_exceptions=True)
+        except Exception:
+            pass
         await client.edit_message(
             msg.chat_id,
             status.id,
             f"✅ تم رفع `{name}` ({human(real)})\n{link}",
         )
-        print(f"[ok] {name} ({human(real)}) -> sent to Telegram", flush=True)
+        await control_update(ctrl, f"✅ خلص رفع: {name}")
+        elapsed = time.monotonic() - started
+        print(f"[ok] {name} ({human(real)}) in {int(elapsed)}s -> sent to Telegram", flush=True)
 
         if DELETE_AFTER:
             try:
@@ -273,18 +435,45 @@ async def handle_message(client, msg, state):
             state["seen"].append(msg.id)
         state.get("attempts", {}).pop(str(msg.id), None)
 
-    except Exception as e:
+    except Cancelled:
         task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
         try:
-            await client.edit_message(msg.chat_id, status.id, f"❌ فشل: {e}")
+            await client.edit_message(
+                msg.chat_id, status.id,
+                f"🚫 اتلغى: {name}\nالملف ماترفعش — ابعت الملف تاني لو عايز تحاول.",
+            )
         except Exception:
             pass
-        print(f"[err] {name}: {e!r}", flush=True)
-        attempts = state.setdefault("attempts", {})
-        attempts[str(msg.id)] = attempts.get(str(msg.id), 0) + 1
-        if attempts[str(msg.id)] >= 3:
-            state["seen"].append(msg.id)
-            print(f"[give-up] {name}: فشل 3 مرات — هيتخطى", flush=True)
+        await control_update(ctrl, f"🚫 اتلغى: {name}")
+        print(f"[cancel] {name}", flush=True)
+
+    except Exception as e:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        if cancel.is_set():
+            # الإلغاء ممكن يطلع في صورة خطأ من requests وسط الرفع
+            try:
+                await client.edit_message(
+                    msg.chat_id, status.id,
+                    f"🚫 اتلغى: {name}\nالملف ماترفعش — ابعت الملف تاني لو عايز تحاول.",
+                )
+            except Exception:
+                pass
+            await control_update(ctrl, f"🚫 اتلغى: {name}")
+            print(f"[cancel] {name}", flush=True)
+        else:
+            try:
+                await client.edit_message(msg.chat_id, status.id, f"❌ فشل: {e}")
+            except Exception:
+                pass
+            await control_update(ctrl, f"❌ فشل: {name}")
+            print(f"[err] {name}: {e!r}", flush=True)
+            attempts = state.setdefault("attempts", {})
+            attempts[str(msg.id)] = attempts.get(str(msg.id), 0) + 1
+            if attempts[str(msg.id)] >= 3:
+                state["seen"].append(msg.id)
+                print(f"[give-up] {name}: فشل 3 مرات — هيتخطى", flush=True)
     finally:
         try:
             for f in os.listdir(tmpdir):
@@ -292,6 +481,8 @@ async def handle_message(client, msg, state):
             os.rmdir(tmpdir)
         except Exception:
             pass
+        CANCELS.pop(status.id, None)
+        ACTIVE.pop(msg.id, None)
         save_state(state)
         await asyncio.to_thread(commit_state)
 
@@ -319,13 +510,46 @@ async def main():
     if not await client.is_user_authorized():
         sys.exit("الجلسة مش صالحة — ولّد TG_SESSION من جديد")
 
-    global STOP
+    global STOP, BOT, ME_ID
     STOP = asyncio.Event()
 
     me = await client.get_me()
+    ME_ID = me.id
     watch = WATCH_CHAT
     target = me.id if watch == "me" else watch
     print(f"مراقبة الشات: {watch} (id={target}) كـ {me.first_name}", flush=True)
+
+    if BOT_TOKEN:
+        try:
+            BOT = TelegramClient(StringSession(), int(TG_API_ID), TG_API_HASH)
+            await BOT.start(bot_token=BOT_TOKEN)
+            bot_me = await BOT.get_me()
+            print(f"البوت جاهز: @{bot_me.username}", flush=True)
+            try:
+                # عشان البوت يقدر يبعتلك في الخاص لازم تبدأ محادثة معاه
+                await client.send_message(bot_me.username, "/start")
+            except Exception:
+                pass
+
+            @BOT.on(events.CallbackQuery)
+            async def on_bot_cb(event):
+                data = event.data or b""
+                if not data.startswith(b"cancel:"):
+                    return
+                try:
+                    key = int(data.split(b":", 1)[1])
+                except Exception:
+                    return
+                ev = CANCELS.get(key)
+                if ev is None:
+                    await event.answer("الملف ده خلص أو مش شغال حاليًا", alert=True)
+                    return
+                ev.set()
+                await event.answer("⏹ بوقف الملف…")
+                await control_update(event, "🚫 اتلغى")
+        except Exception as e:
+            print(f"[bot] تعذر تشغيل البوت: {e!r}", flush=True)
+            BOT = None
 
     state = load_state()
     if not state["initialized"]:
@@ -358,6 +582,21 @@ async def main():
             await handle_message(client, msg, state)
         finally:
             BUSY -= 1
+
+    @client.on(events.NewMessage())
+    async def on_cancel_word(event):
+        msg = event.message
+        if msg.chat_id != target or msg.media:
+            return
+        text = (msg.raw_text or "").strip().lower()
+        if text not in CANCEL_WORDS:
+            return
+        if not CANCELS:
+            await client.send_message(target, "مفيش ملف شغال دلوقتي.", reply_to=msg.id)
+            return
+        for ev in list(CANCELS.values()):
+            ev.set()
+        await client.send_message(target, "⏹ بلغت الإلغاء…", reply_to=msg.id)
 
     await client.send_message(target, "👀 بدأت المراقبة — أي ملف تبعته هنا هيترفع على Gofile أوتوماتيك.")
     print("watching...", flush=True)

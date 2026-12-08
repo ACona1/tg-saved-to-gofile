@@ -68,6 +68,7 @@ jobs:
           TG_API_ID: ${{ secrets.TG_API_ID }}
           TG_API_HASH: ${{ secrets.TG_API_HASH }}
           TG_SESSION: ${{ secrets.TG_SESSION }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
           GOFILE_FOLDER: ${{ vars.GOFILE_FOLDER }}
           DELETE_AFTER_UPLOAD: ${{ vars.DELETE_AFTER_UPLOAD }}
@@ -97,7 +98,9 @@ jobs:
           git push
 
       - name: Chain next run
-        if: always() && steps.guard.outputs.go == 'yes'
+        # بنعيد التشغيل بس لو الرن خلص بنجاح. لو الجلسة باظت أو حصل خطأ،
+        # الـ watchdog (cron) هو اللي هيحاول تاني بعد شوية — كده مفيش لوب.
+        if: success() && steps.guard.outputs.go == 'yes'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GH_PAT }}
