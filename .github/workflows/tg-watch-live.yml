@@ -6,6 +6,12 @@ name: tg-watch-live
 
 on:
   workflow_dispatch:
+    inputs:
+      backlog:
+        description: "عدد الرسائل القديمة اللي تتعالج قبل بدء المراقبة (للتعويض)"
+        required: false
+        default: "0"
+        type: string
   schedule:
     - cron: "*/30 * * * *"
 
@@ -67,12 +73,13 @@ jobs:
           DELETE_AFTER_UPLOAD: ${{ vars.DELETE_AFTER_UPLOAD }}
           STATE_FILE: tg_watch_state.json
           COMMIT_STATE: "1"
+          BACKLOG: ${{ inputs.backlog }}
         run: |
           set -euo pipefail
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git pull --rebase --autostash -q || true
-          python tg_watch.py --max-minutes 330
+          python tg_watch.py --max-minutes 330 --backlog "${BACKLOG:-0}"
 
       - name: Save state (fallback)
         if: always() && steps.guard.outputs.go == 'yes'
